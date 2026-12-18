@@ -61,8 +61,8 @@ class LocalLLM : AIAgent {
   override val providerName = "Local LLM"
 
   companion object {
-      private const val MAX_PROMPT_CHARS = 12000
-      private const val MAX_SYSTEM_CHARS = 5000
+      private const val MAX_PROMPT_CHARS = 9000
+      private const val MAX_SYSTEM_CHARS = 2500
       private const val MAX_PROJECT_TREE_CHARS = 1800
       private const val MAX_FILE_CHARS = 2200
       private const val MAX_TOTAL_FILE_CHARS = 5200
