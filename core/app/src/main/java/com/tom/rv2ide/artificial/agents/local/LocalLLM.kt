@@ -61,6 +61,15 @@ class LocalLLM : AIAgent {
   override val providerName = "Local LLM"
 
   companion object {
+      private const val MAX_PROMPT_CHARS = 12000
+      private const val MAX_SYSTEM_CHARS = 5000
+      private const val MAX_PROJECT_TREE_CHARS = 1800
+      private const val MAX_FILE_CHARS = 2200
+      private const val MAX_TOTAL_FILE_CHARS = 5200
+      private const val MAX_CONTEXT_CHARS = 1200
+      private const val MAX_HISTORY_CHARS = 1600
+      private const val MAX_HISTORY_MESSAGES = 4
+
       fun registerAgent() {
           AIAgentRegistry.register("localllm", object : AIAgentRegistry.AgentFactory {
               override fun create(context: Context): AIAgent {
@@ -275,17 +284,6 @@ class LocalLLM : AIAgent {
           Result.failure(e)
         }
       }
-
-  private companion object PromptLimits {
-    const val MAX_PROMPT_CHARS = 12000
-    const val MAX_SYSTEM_CHARS = 5000
-    const val MAX_PROJECT_TREE_CHARS = 1800
-    const val MAX_FILE_CHARS = 2200
-    const val MAX_TOTAL_FILE_CHARS = 5200
-    const val MAX_CONTEXT_CHARS = 1200
-    const val MAX_HISTORY_CHARS = 1600
-    const val MAX_HISTORY_MESSAGES = 4
-  }
 
   private fun takeTail(value: String, maxChars: Int): String =
       if (value.length <= maxChars) value else value.takeLast(maxChars)
