@@ -195,68 +195,14 @@ class LocalLLM : AIAgent {
               )
           }
 
-          val fileContents = readRelevantFiles()
           val needsCorrection = isUserRequestingCorrection(prompt)
-
-          val fullPrompt = buildString {
-            append("=== PROJECT STRUCTURE (THESE ARE THE EXACT PATHS YOU MUST USE) ===\n")
-            if (projectTreeResult != null) {
-              append(projectTreeResult!!.tree)
-              append("\n\n")
-              append("CRITICAL: Use ONLY the paths shown above. Do NOT make up fake paths like '/storage/emulated/0/project' or 'com.example.yourproject'.\n")
-              append("CRITICAL: Look at the actual paths above and use those EXACT paths.\n\n")
-            }
-            
-            if (fileContents.isNotEmpty()) {
-              append("=== CURRENT FILES CONTENT ===\n")
-              fileContents.forEach { (path, content) ->
-                append("FILE: $path\n")
-                append("CONTENT:\n")
-                append(content)
-                append("\n\n")
-              }
-            }
-            
-            if (context != null) {
-              append("=== ADDITIONAL CONTEXT ===\n")
-              append(context)
-              append("\n\n")
-            }
-            
-            if (conversationHistory.isNotEmpty()) {
-              append("=== CONVERSATION HISTORY ===\n")
-              conversationHistory.forEach { msg ->
-                append("${msg.role.uppercase()}: ${msg.content}\n\n")
-              }
-            }
-
-            if (needsCorrection && modificationHistory.isNotEmpty()) {
-              append("=== CORRECTION REQUIRED ===\n")
-              append("The user indicated the previous modification was WRONG.\n")
-              append("Previous failed attempts:\n")
-              modificationHistory.takeLast(3).forEach { attempt ->
-                append("Attempt ${attempt.attemptNumber}: ${attempt.filePath}\n")
-                append("Result: ${if (attempt.success) "Applied but user rejected" else "Failed"}\n\n")
-              }
-              append("You MUST try a DIFFERENT approach. Do NOT repeat the same solution.\n")
-              append("Analyze what went wrong and provide a better solution.\n\n")
-            }
-
-            if (currentAttemptCount > 0) {
-              append("=== RETRY ATTEMPT $currentAttemptCount/$maxRetryAttempts ===\n")
-              append("This is retry attempt number $currentAttemptCount.\n")
-              append("Previous attempts did not satisfy the user.\n")
-              append("Think carefully and provide a different solution.\n\n")
-            }
-            
-            append("=== USER REQUEST ===\n")
-            append(prompt)
-          }
+          val fileContents = readRelevantFiles(prompt)
+          val fullPrompt = buildBoundedPrompt(prompt, context, fileContents, needsCorrection)
 
           val messages = JSONArray()
           messages.put(JSONObject().apply {
             put("role", "system")
-            put("content", writingRules.useThis())
+            put("content", takeTail(writingRules.useThis(), MAX_SYSTEM_CHARS))
           })
           messages.put(JSONObject().apply {
             put("role", "user")
@@ -267,6 +213,7 @@ class LocalLLM : AIAgent {
             put("model", modelName)
             put("messages", messages)
             put("temperature", 0.7)
+            put("max_tokens", 640)
             put("stream", false)
           }
 
@@ -329,33 +276,96 @@ class LocalLLM : AIAgent {
         }
       }
 
-  private fun readRelevantFiles(): Map<String, String> {
-    val filesContent = mutableMapOf<String, String>()
-    val tree = projectTreeResult?.tree ?: return filesContent
-    
-    val filePaths = tree.lines().filter { it.isNotBlank() }
-    
-    filePaths.forEach { filePath ->
-      val trimmedPath = filePath.trim()
-      val file = File(trimmedPath)
-      
-      if (file.isFile && 
-          (trimmedPath.endsWith(".kt") || 
-           trimmedPath.endsWith(".java") ||
-           trimmedPath.endsWith(".xml") ||
-           trimmedPath.endsWith(".gradle") ||
-           trimmedPath.endsWith(".gradle.kts")) &&
-          !trimmedPath.contains("/build/") && 
-          !trimmedPath.contains("/.gradle/")) {
-        try {
-          val content = file.readText()
-          filesContent[trimmedPath] = content
-        } catch (e: Exception) {
-        }
+  private companion object PromptLimits {
+    const val MAX_PROMPT_CHARS = 12000
+    const val MAX_SYSTEM_CHARS = 5000
+    const val MAX_PROJECT_TREE_CHARS = 1800
+    const val MAX_FILE_CHARS = 2200
+    const val MAX_TOTAL_FILE_CHARS = 5200
+    const val MAX_CONTEXT_CHARS = 1200
+    const val MAX_HISTORY_CHARS = 1600
+    const val MAX_HISTORY_MESSAGES = 4
+  }
+
+  private fun takeTail(value: String, maxChars: Int): String =
+      if (value.length <= maxChars) value else value.takeLast(maxChars)
+
+  private fun readRelevantFiles(prompt: String): Map<String, String> {
+    val tree = projectTreeResult?.tree ?: return emptyMap()
+    val candidates = tree.lines().map { it.trim() }.filter { path ->
+      val lower = path.lowercase()
+      path.isNotBlank() &&
+      (lower.endsWith(".kt") || lower.endsWith(".java") || lower.endsWith(".xml") ||
+       lower.endsWith(".gradle") || lower.endsWith(".gradle.kts")) &&
+      !lower.contains("/build/") && !lower.contains("/.gradle/")
+    }
+    val keywords = Regex("[A-Za-z_][A-Za-z0-9_]{2,}")
+        .findAll(prompt.lowercase()).map { it.value }.toSet()
+    val selected = candidates.mapIndexed { index, path ->
+      val lower = path.lowercase()
+      val score = keywords.count { lower.contains(it) } * 10 +
+          (if (lower.contains("mainactivity") || lower.contains("manifest")) 2 else 0)
+      Triple(path, score, index)
+    }.sortedWith(compareByDescending<Triple<String, Int, Int>> { it.second }.thenBy { it.third })
+      .take(5).map { it.first }
+
+    val result = linkedMapOf<String, String>()
+    var total = 0
+    for (path in selected) {
+      if (total >= MAX_TOTAL_FILE_CHARS) break
+      val file = File(path)
+      if (!file.isFile) continue
+      try {
+        val limit = minOf(MAX_FILE_CHARS, MAX_TOTAL_FILE_CHARS - total)
+        val raw = file.readText()
+        val content = if (raw.length > limit) raw.take(limit) + "\n/* ... truncated ... */" else raw
+        result[path] = content
+        total += content.length
+      } catch (_: Exception) {
       }
     }
-    
-    return filesContent
+    return result
+  }
+
+  private fun buildBoundedPrompt(
+      prompt: String,
+      context: String?,
+      fileContents: Map<String, String>,
+      needsCorrection: Boolean
+  ): String {
+    val tree = takeTail(projectTreeResult?.tree.orEmpty(), MAX_PROJECT_TREE_CHARS)
+    val historyText = buildString {
+      var remaining = MAX_HISTORY_CHARS
+      for (msg in conversationHistory.takeLast(MAX_HISTORY_MESSAGES).asReversed()) {
+        if (remaining <= 0) break
+        val entry = "${msg.role.uppercase()}: ${takeTail(msg.content, minOf(remaining, 700))}\n\n"
+        append(entry)
+        remaining -= entry.length
+      }
+    }.trim()
+    val prefix = buildString {
+      if (tree.isNotBlank()) append("=== PROJECT STRUCTURE (LIMITED) ===\n").append(tree).append("\n\n")
+      if (fileContents.isNotEmpty()) {
+        append("=== RELEVANT FILE CONTENT ===\n")
+        fileContents.forEach { (path, content) ->
+          append("FILE: ").append(path).append("\n").append(content).append("\n\n")
+        }
+      }
+      if (!context.isNullOrBlank()) append("=== ADDITIONAL CONTEXT ===\n").append(takeTail(context, MAX_CONTEXT_CHARS)).append("\n\n")
+      if (historyText.isNotBlank()) append("=== RECENT HISTORY ===\n").append(historyText).append("\n\n")
+      if (needsCorrection && modificationHistory.isNotEmpty()) {
+        append("=== CORRECTION REQUIRED ===\n")
+        modificationHistory.takeLast(2).forEach { attempt ->
+          append("Attempt ${attempt.attemptNumber}: ${attempt.filePath}; ")
+          append(if (attempt.success) "applied but rejected" else "failed").append("\n")
+        }
+        append("Use a different approach.\n\n")
+      }
+      if (currentAttemptCount > 0) append("RETRY ATTEMPT $currentAttemptCount/$maxRetryAttempts\n\n")
+    }
+    val userSection = "=== USER REQUEST ===\n" + takeTail(prompt, MAX_PROMPT_CHARS / 2)
+    val available = (MAX_PROMPT_CHARS - userSection.length).coerceAtLeast(0)
+    return takeTail(prefix, available) + userSection
   }
 
   fun readFile(filePath: String): String? {
